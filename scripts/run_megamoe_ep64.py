@@ -116,7 +116,13 @@ def launch(args, output, code):
             else:
                 test += ['--samples-dir', str(stage)]
             test += ['--clock-align', str(args.clock_align),
-                     '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                     '--clock-align-lead-us', str(args.clock_align_lead_us),
+                     '--clock-backend', args.clock_backend,
+                     '--clock-tick-period-ns', str(args.clock_tick_period_ns)]
+            if args.clock_backend == 'tilexr' and args.clock_align:
+                test += ['--tilexr-prefix', str(args.tilexr_prefix),
+                         '--tilexr-bridge', str(args.tilexr_bridge),
+                         '--tilexr-endpoint', args.tilexr_endpoint]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
                    f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
             setup = []
@@ -226,6 +232,10 @@ def verify(args, output):
                     if clocks['timer'] != args.timer or clocks['clock_align'] != bool(args.clock_align) or len(clocks['samples']) != 30:
                         raise RuntimeError(f'Measurement configuration mismatch: {directory}, rank {rank}')
                     if args.clock_align:
+                        if getattr(args, 'clock_backend', 'native') == 'tilexr' and any(
+                                r.get('backend') != 'tilexr' or 'model' not in r or
+                                r['release_cycle'] < r['reference_cycle'] for r in clocks['samples']):
+                            raise RuntimeError(f'Invalid TileXR model/release evidence: {directory}, rank {rank}')
                         local = [r['reference_cycle'] for r in clocks['samples']]
                         if references is not None and references != local:
                             raise RuntimeError(f'Cross-rank clock reference mismatch: {directory}, rank {rank}')
@@ -235,6 +245,7 @@ def verify(args, output):
         if args.measure_timer:
             timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
                                 clock_align=bool(args.clock_align), timer=args.timer,
+                                clock_backend=getattr(args, 'clock_backend', 'native'),
                                 **summarize_rank_samples(measured_ranks)))
         elif not args.timer:
             values = distribution(maxima)
@@ -273,6 +284,13 @@ def main():
     parser.add_argument('--git-proxy', default='', help='可选代码/子模块下载代理，默认沿用原 Git 配置')
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
                         help='融合算子前 sleep-until-tick，覆盖性能采样和timer trace；默认0关闭，传1开启')
+    parser.add_argument('--clock-backend', choices=['native', 'tilexr'], default='native',
+                        help='native 为 PR4 对齐；tilexr 使用外部安装的真实 TileXR API，默认 native')
+    parser.add_argument('--clock-tick-period-ns', type=int, default=1000000,
+                        help='公共 tick 周期 ns，默认 1000000；两后端对照须使用相同值')
+    parser.add_argument('--tilexr-prefix', type=Path, help='各容器中一致的 TileXR 安装前缀')
+    parser.add_argument('--tilexr-bridge', type=Path, help='各容器中一致的 MegaMoE TileXR 桥接 so')
+    parser.add_argument('--tilexr-endpoint', help='独立 TileXR bootstrap IPv4:PORT')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
@@ -281,6 +299,11 @@ def main():
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
+    if args.clock_tick_period_ns <= 0 or args.clock_tick_period_ns % 1000:
+        parser.error('--clock-tick-period-ns must be a positive multiple of 1000')
+    if args.clock_align and args.clock_backend == 'tilexr' and not all((
+            args.tilexr_prefix, args.tilexr_bridge, args.tilexr_endpoint)):
+        parser.error('TileXR requires --tilexr-prefix, --tilexr-bridge, --tilexr-endpoint')
     if args.ssh_key:
         SSH_OPTIONS.extend(['-i', str(args.ssh_key.resolve())])
     if args.output_dir and not args.output_dir.is_absolute():

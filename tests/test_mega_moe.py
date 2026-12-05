@@ -375,7 +375,17 @@ def test(local_rank, args):
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
     timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
-    clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
+    clock_align = None
+    if args.clock_align:
+        if args.clock_backend == 'tilexr':
+            from deep_gemm.mega.tilexr_clock_align import TileXRClockAlign
+            clock_align = TileXRClockAlign(group, args.clock_align_lead_us,
+                prefix=args.tilexr_prefix, bridge=args.tilexr_bridge, endpoint=args.tilexr_endpoint,
+                output=(args.timer_dir or args.samples_dir) / 'tilexr-calibration',
+                period_ns=args.clock_tick_period_ns)
+        else:
+            clock_align = ClockAlign(group, args.clock_align_lead_us,
+                                     period_ns=args.clock_tick_period_ns)
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -477,6 +487,8 @@ def test(local_rank, args):
             # DeepEP allocates via ACL, which cannot reclaim PyTorch's cached memory
             torch.npu.empty_cache()
     base.destroy()
+    if clock_align is not None and hasattr(clock_align, 'close'):
+        clock_align.close()
     dist.destroy_process_group()
 
 
@@ -513,6 +525,13 @@ if __name__ == '__main__':
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
                         help='算子前在当前 stream 调用 sleep-until-tick，默认关闭')
+    parser.add_argument('--clock-backend', choices=['native', 'tilexr'], default='native',
+                        help='对齐后端：native 为 PR4，tilexr 为独立实验；默认 native')
+    parser.add_argument('--clock-tick-period-ns', type=int, default=1000000,
+                        help='公共 tick 周期，默认 1000000 ns；TileXR 必须验证所有 rank 同 tick')
+    parser.add_argument('--tilexr-prefix', type=Path, help='TileXR 安装前缀，默认不加载 TileXR')
+    parser.add_argument('--tilexr-bridge', type=Path, help='已构建的 MegaMoE TileXR 桥接 so')
+    parser.add_argument('--tilexr-endpoint', help='独立 TileXR bootstrap IPv4:PORT，不能复用 HCCL 端口')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
                         help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,
@@ -522,6 +541,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
+    if args.clock_align and args.clock_backend == 'tilexr' and (
+            not all((args.tilexr_prefix, args.tilexr_bridge, args.tilexr_endpoint)) or
+            (args.timer_dir is None and args.samples_dir is None)):
+        parser.error('TileXR requires prefix/bridge/endpoint and a persistent output directory')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

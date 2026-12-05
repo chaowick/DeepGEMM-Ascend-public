@@ -1,6 +1,7 @@
 """校准 Ascend 950 设备时钟，并在当前 NPU stream 上定时放行。"""
 
 from contextlib import contextmanager
+import time
 
 from .timer import CYCLES_PER_US
 
@@ -24,12 +25,15 @@ def estimate_offset(rows):
 class ClockAlign:
     """组内所有 rank 以相同顺序调用 launch，操作在当前 stream 上排队。"""
 
-    def __init__(self, group, lead_us):
+    def __init__(self, group, lead_us, *, period_ns=1000000):
         import torch
         from .. import _C
 
         if not 1_000 <= lead_us <= 10_000_000:
             raise ValueError('clock-align lead must be in [1000, 10000000] us')
+        if period_ns <= 0 or period_ns % 1000:
+            raise ValueError('tick period must be a positive multiple of 1000 ns')
+        self.period_ns = period_ns
         self.group, self.lead_us = group, lead_us
         self.rank, self.world = group.rank(), group.size()
         device = torch.device('npu', torch.npu.current_device())
@@ -62,6 +66,7 @@ class ClockAlign:
             if launched:
                 raise RuntimeError('one clock-align context requires exactly one fused launch')
             launched = True
+            calibration_start = time.perf_counter()
             self.mailboxes.buffer.zero_()
             self.samples.zero_()
             torch.npu.current_stream().synchronize()
@@ -78,9 +83,10 @@ class ClockAlign:
                 raise RuntimeError(f'{operation}: clock calibration failed on ranks {failed}')
             offset, error_bound = model
             # 对齐到 rank0 的整毫秒 tick，避免各 rank 单独选择 deadline。
-            tick = 1000 * CYCLES_PER_US
+            tick = self.period_ns // 1000 * CYCLES_PER_US
             reference_cycle = ((ranks[0][1] + self.lead_us * CYCLES_PER_US + tick - 1) // tick) * tick
-            info.update(reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
+            info.update(backend='native', calibration_host_us=(time.perf_counter() - calibration_start) * 1e6,
+                        reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
                         tick_cycles=tick)
             _C._clock_align_sleep_until(reference_cycle - offset, self.release)
 
@@ -94,5 +100,6 @@ class ClockAlign:
         failed = [rank for rank, (start, end) in enumerate(observed) if not start < reference_cycle <= end]
         if failed:
             raise RuntimeError(f'{operation}: missed clock-align deadline on ranks {failed}')
+        info['wait_us'] = (released - entered) / CYCLES_PER_US
         info['release_cycle'] = released + offset
         info['release_skew_cycles'] = max(row[1] for row in observed) - min(row[1] for row in observed)

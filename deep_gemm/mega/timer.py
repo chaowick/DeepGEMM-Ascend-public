@@ -105,6 +105,14 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     events = decode(raw, rank)
     offset = clock_alignment['offset_cycles'] if clock_alignment else 0
     origin = clock_alignment['reference_cycle'] if clock_alignment else min(event[-2] for event in events)
+    model = clock_alignment.get('model') if clock_alignment else None
+
+    def reference(cycle):
+        if model is None:
+            return cycle + offset
+        delta = cycle - model['local_anchor']
+        return (model['reference_anchor'] + delta +
+                delta * model['rate_correction_q32'] // (1 << 32))
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stem = f'rank{rank:04d}_timer'
@@ -128,7 +136,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             name = family if index < 0 else f'{family}_{index}'
             json.dump(dict(ph='X', name=name, cat=category(family), pid=rank,
                            tid=core * len(LANES) + LANES.index(lane),
-                           ts=(start + offset - origin) / CYCLES_PER_US,
+                           ts=(reference(start) - origin) / CYCLES_PER_US,
                            dur=(end - start) / CYCLES_PER_US), out, separators=(',', ':'))
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,

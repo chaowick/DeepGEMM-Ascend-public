@@ -42,6 +42,24 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_tilexr_model_maps_negative_delta_and_affine_trace(self):
+        from types import SimpleNamespace
+        path = TIMER_MODULE.with_name('tilexr_clock_align.py')
+        spec = importlib.util.spec_from_file_location('tilexr_alignment_cpu', path)
+        alignment = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(alignment)
+        model = dict(local_anchor=10000, reference_anchor=20000,
+                     rate_correction_q32=1 << 20)
+        self.assertEqual(alignment.corrected_cycle(SimpleNamespace(**model), 5000), 14998)
+        raw = Raw()
+        info = dict(reference_cycle=0, offset_cycles=0, model=model)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory, clock_alignment=info)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+            event = next(e for e in trace['traceEvents'] if e['ph'] == 'X')
+            self.assertEqual(event['ts'], alignment.corrected_cycle(SimpleNamespace(**model), 1000)
+                             / timer.CYCLES_PER_US)
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         from types import SimpleNamespace
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
