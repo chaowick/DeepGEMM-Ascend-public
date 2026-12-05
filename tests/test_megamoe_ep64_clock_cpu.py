@@ -6,7 +6,7 @@ import io
 import shlex
 import sys
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -50,7 +50,7 @@ class ClockLauncherTests(unittest.TestCase):
                 kwargs['stdout'].write(data.getvalue())
             target = Path(directory) / 'node01'
             with patch.object(runner.subprocess, 'run', side_effect=receive):
-                runner.collect_container_results('node1', Path('/container/results/node01'), target, 'deepep_test')
+                runner.collect_container_results('node1', PurePosixPath('/container/results/node01'), target, 'deepep_test')
             self.assertEqual((target / 'case001/rank0008_timer.json').read_bytes(), payload)
 
     def test_clock_and_timer_are_independent_in_worker_commands(self):
