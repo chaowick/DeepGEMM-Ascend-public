@@ -51,6 +51,7 @@ def collect(runs, ranks):
     result = {}
     for bs, item in by_shape.items():
         summary = summarize_rank_samples(item.pop('rank_samples'))
+        summary['all_rank_task_us'] = summary['all_rank_duration_us']
         result[bs] = {key: summary[key] for key in ('slowest_rank_us', 'all_rank_task_us', 'rank_range_us')}
         result[bs]['rounds'] = len(summary['iterations'])
         for key, values in item.items():

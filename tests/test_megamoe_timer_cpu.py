@@ -42,6 +42,32 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_clock_comparison_accepts_runner_distribution_schema(self):
+        import sys
+        from unittest.mock import patch
+        scripts = TIMER_MODULE.parents[2] / 'scripts'
+        with patch.object(sys, 'path', [str(scripts), *sys.path]):
+            from compare_megamoe_clocks import collect
+        with TemporaryDirectory() as temporary:
+            run = Path(temporary)
+            config = dict(hosts=['node0', 'node1'], num_processes=1, timer=1,
+                          num_tokens=[32], clock_align=0)
+            (run / 'config.json').write_text(json.dumps(config))
+            for rank in range(2):
+                case = run / f'node{rank:02d}/case001_bs32_shared1'
+                case.mkdir(parents=True)
+                with (case / f'rank{rank:04d}_msprof.csv').open('w', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['iteration', 'duration_us'])
+                    writer.writerows((i, 10 + rank) for i in range(1, 31))
+                (case / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
+                    dict(clock_align=False, timer=1, samples=[None] * 30)))
+            result = collect([run, run], 2)[32]
+            self.assertEqual(result['rounds'], 60)
+            self.assertEqual(result['rank_range_us']['p50'], 1)
+            self.assertEqual(result['all_rank_task_us']['p50'], 10.5)
+            self.assertEqual(result['slowest_rank_us']['p50'], 11)
+
     def test_tilexr_model_maps_negative_delta_and_affine_trace(self):
         from types import SimpleNamespace
         path = TIMER_MODULE.with_name('tilexr_clock_align.py')
