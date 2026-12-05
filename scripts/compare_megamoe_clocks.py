@@ -21,7 +21,8 @@ def collect(runs, ranks):
             for rank in range(ranks):
                 node = run / f'node{rank // config["num_processes"]:02d}'
                 directory = node / f'case{case:03d}_bs{bs}_shared1'
-                rows = list(csv.DictReader((directory / f'rank{rank:04d}_msprof.csv').open(newline='')))
+                with (directory / f'rank{rank:04d}_msprof.csv').open(newline='') as sample_file:
+                    rows = list(csv.DictReader(sample_file))
                 if [int(row['iteration']) for row in rows] != list(range(1, 31)):
                     raise ValueError(f'Expected 30 ordered PMU samples: {directory}, rank {rank}')
                 item['rank_samples'][rank].extend(float(row['duration_us']) for row in rows)
