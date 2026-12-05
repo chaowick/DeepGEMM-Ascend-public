@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from clock_ab.dispatch_distributions import distribution
 
 
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
@@ -108,9 +109,14 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', '1', '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.timer:
-                test += ['--skip-prof', '--timer-dir', str(stage)]
+                test += ['--timer-dir', str(stage)]
+                if args.measure_timer:
+                    test += ['--profile-timer', '--samples-dir', str(stage)]
+                else:
+                    test += ['--skip-prof']
             else:
                 test += ['--samples-dir', str(stage)]
+            test += ['--clock', str(args.clock), '--clock-lead-us', str(args.clock_lead_us)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
                    f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
             setup = []
@@ -161,8 +167,11 @@ def launch(args, output, code):
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
     summary = []
+    distributions = []
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
+        per_iteration = [[] for _ in range(30)]
+        reference_cycles = set()
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
             if args.timer:
@@ -170,7 +179,16 @@ def verify(args, output):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
                     if path.stat().st_size == 0:
                         raise RuntimeError(f'Empty trace: {path}')
-                continue
+                trace = json.loads((directory / f'rank{rank:04d}_timer.json').read_text())
+                alignment = trace['metadata'].get('clock_alignment')
+                if args.clock:
+                    if not alignment or alignment.get('release_cycle', 0) < alignment['reference_cycle']:
+                        raise RuntimeError(f'Missing or invalid clock release metadata for rank {rank}')
+                    reference_cycles.add(alignment['reference_cycle'])
+                elif alignment is not None:
+                    raise RuntimeError(f'Clock disabled but aligned trace found for rank {rank}')
+                if not args.measure_timer:
+                    continue
             path = directory / f'rank{rank:04d}_msprof.csv'
             with path.open(newline='') as f:
                 rows = list(csv.DictReader(f))
@@ -181,24 +199,44 @@ def verify(args, output):
                 if not math.isfinite(us) or us <= 0:
                     raise RuntimeError(f'Invalid duration in {path}, iteration {i+1}')
                 maxima[i] = max(maxima[i], us)
-        if not args.timer:
+                per_iteration[i].append(us)
+        if args.timer and args.clock and len(reference_cycles) != 1:
+            raise RuntimeError(f'Rank reference clocks differ in case {case}')
+        if not args.timer or args.measure_timer:
             ordered = sorted(maxima)
             # Linear interpolation over the 30 per-iteration slowest ranks.
             def percentile(q):
                 x = q * (len(ordered) - 1)
                 return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
             summary.append([bs, world, len(maxima), *(percentile(q) for q in (.50, .95, .99))])
+            distributions.append(dict(tokens_per_rank=bs, ranks=world,
+                all_samples=distribution([value for iteration in per_iteration for value in iteration]),
+                across_rank_range_per_iteration=distribution([max(values)-min(values) for values in per_iteration]),
+                across_rank_max_per_iteration=distribution(maxima)))
     if summary:
         with (output / 'rank_max_percentiles.csv').open('w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['tokens_per_rank', 'ranks', 'iterations', 'p50_us', 'p95_us', 'p99_us'])
             writer.writerows(summary)
+        (output / 'kernel_distributions.json').write_text(json.dumps(dict(
+            clock=args.clock, timer=args.timer, timer_in_profile=bool(args.timer and args.measure_timer),
+            clock_lead_us=args.clock_lead_us, iterations=30,
+            scope='mega_moe_impl kernel duration; calibration and lead excluded',
+            cases=distributions), indent=2) + '\n')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
                         help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
+    parser.add_argument('--clock', type=int, choices=(0, 1), default=0,
+                        help='独立时钟对齐开关：0 关闭、1 开启，默认 0；不改变 --timer')
+    parser.add_argument('--measure-timer', action='store_true',
+                        help='在 --timer 1 时额外采集 30 次 timer-on kernel 耗时用于开销对比，默认关闭')
+    parser.add_argument('--clock-lead-us', type=int, default=200_000,
+                        help='时钟定时放行提前量，单位 us，默认 %(default)s')
+    parser.add_argument('--output-root', type=Path, default=Path.cwd(),
+                        help='日志和 results 的父目录，默认当前目录；容器内请指定宿主机映射目录')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
@@ -211,22 +249,24 @@ def main():
     args = parser.parse_args()
     if (len(set(args.hosts)) != len(args.hosts) or args.num_processes < 1 or args.timeout <= 0 or
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
-            384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
+            384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute() or
+            not 1_000 <= args.clock_lead_us <= 10_000_000 or not args.output_root.is_absolute() or
+            (args.measure_timer and not args.timer)):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
     # Stop peer workers if the controller receives SIGTERM as well as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
+    prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}_clock{args.clock}'
     timestamp = time.strftime('%m%d%H%M')
     attempt = 1
     while True:
         repeat = '' if attempt == 1 else f'_run{attempt}'
-        output = Path.cwd() / f'{prefix}{repeat}_{timestamp}'
+        output = args.output_root / f'{prefix}{repeat}_{timestamp}'
         try:
             output.mkdir()
             break
         except FileExistsError:
             attempt += 1
-    (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
+    (output / 'config.json').write_text(json.dumps(vars(args), indent=2, default=str) + '\n')
     print(output, flush=True)
     code = prepare_code(args, output) if len(args.hosts) > 1 else Path(args.repo)
     launch(args, output, code)

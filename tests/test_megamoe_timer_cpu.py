@@ -42,6 +42,37 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_aligned_trace_uses_rank_zero_time_and_preserves_raw_csv(self):
+        reference = Raw()
+        peer = Raw()
+        for lane in range(timer.N_CORE_COUNT):
+            base = lane * timer.COUNTERS_PER_CORE
+            peer.data[base] += 400
+            peer.data[base + 1] += 400
+        with TemporaryDirectory() as directory:
+            for rank, raw, offset in ((0, reference, 0), (1, peer, -400)):
+                alignment = dict(reference_cycle=900, offset_cycles=offset)
+                timer.export_trace(raw, directory, rank, clock_alignment=alignment)
+                stem = Path(directory) / f'rank{rank:04d}_timer'
+                trace = json.loads(stem.with_suffix('.json').read_text())
+                self.assertEqual(trace['metadata']['clock_alignment'], alignment)
+                event = next(event for event in trace['traceEvents'] if event['ph'] == 'X')
+                self.assertEqual((event['ts'], event['dur']), (0.1, 5.0))
+                with stem.with_suffix('.csv').open(newline='') as stream:
+                    self.assertEqual(int(next(csv.DictReader(stream))['start_cycle']), 1000 - offset)
+
+    def test_clock_offset_uses_lowest_round_trip_and_detects_timeout(self):
+        source = TIMER_MODULE.with_name('clock_align.py').read_text(encoding='utf-8')
+        function = next(node for node in ast.parse(source).body
+                        if isinstance(node, ast.FunctionDef) and node.name == 'estimate_offset')
+        scope = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), 'estimate_offset', 'exec'), scope)
+        estimate_offset = scope['estimate_offset']
+        rows = [(1000, 970, 980, 1060), (1100, 1056, 1060, 1117), (0, 0, 0, 0), (1200, 1177, 1182, 1259)]
+        self.assertEqual(estimate_offset(rows), (-50, 7))
+        self.assertIsNone(estimate_offset(rows[:3]))
+        self.assertIsNone(estimate_offset([rows[2], rows[0], rows[2], rows[1]]))
+
     def test_flash_ep64_simulation_routes_balance_across_ep8(self):
         # Load just the pure routing function; the benchmark module imports torch_npu.
         source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')

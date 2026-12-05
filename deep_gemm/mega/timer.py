@@ -100,10 +100,17 @@ def decode(raw, rank=0):
     return events
 
 
-def export_trace(raw, directory, rank=0):
+def export_trace(raw, directory, rank=0, *, clock_alignment=None):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     events = decode(raw, rank)
-    origin = min(event[-2] for event in events)
+    if clock_alignment is None:
+        origin = min(event[-2] for event in events)
+        offset = 0
+        clock = 'rank-relative; not synchronized across ranks'
+    else:
+        origin = clock_alignment['reference_cycle']
+        offset = clock_alignment['offset_cycles']
+        clock = 'rank 0 reference; calibrated across ranks'
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stem = f'rank{rank:04d}_timer'
@@ -127,14 +134,15 @@ def export_trace(raw, directory, rank=0):
             name = family if index < 0 else f'{family}_{index}'
             json.dump(dict(ph='X', name=name, cat=category(family), pid=rank,
                            tid=core * len(LANES) + LANES.index(lane),
-                           ts=(start - origin) / CYCLES_PER_US,
+                           ts=(start + offset - origin) / CYCLES_PER_US,
                            dur=(end - start) / CYCLES_PER_US), out, separators=(',', ':'))
         out.write('],"metadata":')
-        json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
-                       origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
-                       issue='Scalar command issue, not hardware completion',
-                       index='sequence within this lane and event family, not a global tile ID'),
-                  out, separators=(',', ':'))
+        metadata = dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
+                        origin_cycle=origin, clock=clock, issue='Scalar command issue, not hardware completion',
+                        index='sequence within this lane and event family, not a global tile ID')
+        if clock_alignment is not None:
+            metadata['clock_alignment'] = clock_alignment
+        json.dump(metadata, out, separators=(',', ':'))
         out.write('}\n')
     return len(events)
 

@@ -242,6 +242,23 @@ export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 
 `*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v3 不兼容旧版 DS v2 raw。
 
+#### 对齐 dispatch/combine 测试与 MegaMoE trace
+
+在 `scripts/pull_and_run_megamoe_ep64.sh` 或 `tests/test_mega_moe.py` 命令中加 `--clock 1`，即可在每次 DeepEP baseline 的 dispatch 和 combine 之前分别校准，并在 MegaMoE 测试与 trace 采集前对齐融合内核的启动。该开关默认 `0`，与 `--timer` 独立；`--timer 1` 仍只开启原有打点。适用于组内设备可通过 UBMEM 互访的 Ascend 950 环境。`--clock-lead-us` 默认 `200000`，用于预留各 rank 提交操作的时间。
+
+绿区八机容器运行时，在 `deepep_test` 中将本仓库和输出目录放到宿主机 bind mount 下。确认八机目标设备空闲后，在 node 0 执行：
+
+```bash
+bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 --clock 1 \
+  --output-root /path/to/host-mapped/results
+```
+
+每次调用前在当前 NPU stream 上完成校准和定时放行；调用后读取同一 stream 的放行记录并校验 deadline，随后导出 timer 数据。十轮 timer 预热与第十一轮正式 trace 均经过对齐；无 timer 的性能采样也可单独使用 `--clock 1`。这不会给生产 `fp8_fp4_mega_moe` API 隐式启用对齐。
+
+对齐后的 JSON trace 使用 rank 0 的共同时间原点，并记录每个 rank 的偏移、估计误差和设备侧放行时间。CSV 继续保存原始 cycle。校准和放行方法参考 [DeepEP PR #27](https://github.com/lueelu/DeepEP/pull/27)。
+
+独立的 dispatch/combine A/B 构建、DeepEP Host 兼容补丁、多机启动参数及耗时分布/极差统计见 [时钟 A/B 验证说明](scripts/clock_ab/README.md)。该入口用于专项验证，完整包构建和 FFN 不在其验证范围内。
+
 ### HC Prenorm GEMM
 
 Prenorm GEMM for the DeepSeek mHC (Manifold-Constrained Hyper-Connections) module, which nearly saturates the HBM write bandwidth.

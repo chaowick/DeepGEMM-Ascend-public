@@ -1,4 +1,5 @@
 import argparse
+from contextlib import nullcontext
 from functools import partial
 import importlib.util
 import os
@@ -11,6 +12,7 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
+from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.mega.timer import allocate_timer, export_trace
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
@@ -191,14 +193,15 @@ class MegaMoECase:
             low_latency=low_latency, timer=timer)
         return out
 
-    def run_baseline(self, synchronize_compile=False):
+    def run_baseline(self, synchronize_compile=False, clock_align=None):
         buffer = self.buffer
         # Dispatch -> Linear1 -> SwiGLU -> Linear2 -> combine, without communication overlap
         # Allocate actual padded receive rows instead of the EP-scaled worst-case capacity
-        recv_x, _, recv_topk_weights, handle, _ = self.ep_buffer.dispatch(
-            self.x, topk_idx=self.topk_idx, topk_weights=self.topk_weights,
-            num_experts=buffer.num_experts, expert_alignment=self.alignment,
-            do_cpu_sync=True, do_expand=True, do_zero_padding=True, use_tma_aligned_col_major_sf=True)
+        with clock_align.launch('DeepEP dispatch') if clock_align else nullcontext():
+            recv_x, _, recv_topk_weights, handle, _ = self.ep_buffer.dispatch(
+                self.x, topk_idx=self.topk_idx, topk_weights=self.topk_weights,
+                num_experts=buffer.num_experts, expert_alignment=self.alignment,
+                do_cpu_sync=True, do_expand=True, do_zero_padding=True, use_tma_aligned_col_major_sf=True)
         layout = handle.psum_num_recv_tokens_per_expert
         l1_y = torch.empty((recv_x[0].size(0), 2 * buffer.intermediate_hidden), dtype=torch.bfloat16, device='npu')
         deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
@@ -217,11 +220,12 @@ class MegaMoECase:
             shared_l2_x = self.swiglu(shared_l1_y)
             deep_gemm.fp8_gemm_nt(shared_l2_x, self.shared_l2_weights, shared_y, recipe=(1, 1, 32))
         # Join ranks after cold compilation before DeepEP combine
-        if synchronize_compile:
+        if synchronize_compile and clock_align is None:
             torch.npu.synchronize()
             dist.barrier(self.reference_group)
         # DeepEP adds shared output during its FP32 combine accumulation
-        return self.ep_buffer.combine(l2_y, handle=handle, bias=shared_y)[0]
+        with clock_align.launch('DeepEP combine') if clock_align else nullcontext():
+            return self.ep_buffer.combine(l2_y, handle=handle, bias=shared_y)[0]
 
     def destroy(self):
         if self.ep_buffer is not None:
@@ -251,7 +255,7 @@ def check_rms_api(case):
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
 
 
-def check_correctness(case, num_runs, low_latency=None):
+def check_correctness(case, num_runs, low_latency=None, clock_align=None):
     buffer = case.buffer
     stats = torch.arange(buffer.num_experts // buffer.group.size(), device=case.y.device, dtype=torch.int32) + 17
     expected_stats = stats.clone()
@@ -261,7 +265,8 @@ def check_correctness(case, num_runs, low_latency=None):
         seed_offset = run_idx % 2 if run_idx < num_runs + 1 else 0
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
         case.y.fill_(float('nan'))
-        output = case.run_fused(stats, low_latency=low_latency)
+        with clock_align.launch('MegaMoE') if clock_align else nullcontext():
+            output = case.run_fused(stats, low_latency=low_latency)
         if seed_offset not in references:
             if case.rms_weight is not None:
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
@@ -280,7 +285,8 @@ def check_correctness(case, num_runs, low_latency=None):
                     else:
                         raise AssertionError('Expected RuntimeError for low_latency=True with num_tokens > 4096')
             if case.ep_buffer is not None:
-                check_output(output, case.run_baseline(synchronize_compile=True), case.rms_weight, case.rms_eps)
+                baseline = case.run_baseline(synchronize_compile=True, clock_align=clock_align)
+                check_output(output, baseline, case.rms_weight, case.rms_eps)
 
             # Count routed selections independently, including duplicates
             topk_idx = case.topk_idx.cpu().flatten()
@@ -301,18 +307,27 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
-    sync_before_forward(case.buffer.group)
-    profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency), sample_csv=sample_csv)
-    on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
+def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None, clock_align=None, timer=None):
+    if clock_align is None:
+        sync_before_forward(case.buffer.group)
+    profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=clock_align is None, backend='fast')
+
+    def run_fused(use_rms_norm):
+        if timer is not None:
+            timer.zero_()
+        with clock_align.launch('MegaMoE') if clock_align else nullcontext():
+            case.run_fused(use_rms_norm=use_rms_norm, low_latency=low_latency, timer=timer)
+
+    prof = profile(partial(run_fused, False), sample_csv=sample_csv)
+    on_us = profile(partial(run_fused, True)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
         kernel_names = ['dispatch_impl', 'dispatch_copy_epilogue_impl',
                         'fp8_dequant_gemm_impl', 'fp8_gemm_impl', 'swiglu_forward_kernel',
                         'combine_impl', 'combine_reduce_epilogue_impl']
         # Keep every GEMM specialization; list queries in bench_msprof select only the first match
-        profiles = bench_msprof(case.run_baseline, return_all_kernels=True, barrier_comm_profiling=True, backend='fast')
+        profiles = bench_msprof(partial(case.run_baseline, clock_align=clock_align),
+                                return_all_kernels=True, barrier_comm_profiling=True, backend='fast')
         num_swiglu_calls = 1 + (case.buffer.num_shared_experts > 0 and case.y.size(0) > 0)
         baseline_us = sum(profile.dur_us * (num_swiglu_calls if 'swiglu' in name else 1)
                           for name, profile in profiles.items() if any(kernel in name for kernel in kernel_names))
@@ -365,7 +380,8 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
-    timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
+    timer = allocate_timer(base.buffer.device) if args.timer_dir is not None or args.profile_timer else None
+    clock_align = ClockAlign(group, args.clock_lead_us) if args.clock else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -411,28 +427,37 @@ def test(local_rank, args):
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
                 if not args.skip_correctness:
-                    sync_before_forward(group)
+                    if clock_align is None:
+                        sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
-                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency,
+                                      clock_align=clock_align)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
-                                         sample_csv=sample_csv), once_in_node=True)
+                                         sample_csv=sample_csv, clock_align=clock_align,
+                                         timer=timer if args.profile_timer else None), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
-                if timer is not None:
-                    run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
-                    sync_before_forward(group)
+                if args.timer_dir is not None:
+                    def run_timed():
+                        with clock_align.launch('MegaMoE trace') if clock_align else nullcontext() as alignment:
+                            case.run_fused(low_latency=args.low_latency, timer=timer)
+                        return alignment
+
+                    if clock_align is None:
+                        sync_before_forward(group)
                     for _ in range(10):
                         run_timed()
                     timer.zero_()
-                    sync_before_forward(group)
-                    run_timed()
+                    if clock_align is None:
+                        sync_before_forward(group)
+                    alignment = run_timed()
                     # The copy waits for the kernel on this worker's current stream.
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
-                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank)
+                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
                     print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     dist.barrier(group)
         finally:
@@ -440,6 +465,7 @@ def test(local_rank, args):
             del case
             # DeepEP allocates via ACL, which cannot reclaim PyTorch's cached memory
             torch.npu.empty_cache()
+    del clock_align
     base.destroy()
     dist.destroy_process_group()
 
@@ -473,14 +499,22 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--profile-timer', action='store_true',
+                        help='性能采样启用 timer 打点，默认关闭；用于独立评估 timer 开销')
     parser.add_argument('--timer-dir', type=Path,
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
+    parser.add_argument('--clock', type=int, choices=(0, 1), default=0,
+                        help='独立启用设备时钟对齐，0 关闭、1 开启，默认 0；不控制 timer 打点')
+    parser.add_argument('--clock-lead-us', type=int, default=200_000,
+                        help='时钟定时放行提前量，单位 us，默认 %(default)s')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
+    if not 1_000 <= args.clock_lead_us <= 10_000_000:
+        parser.error('--clock-lead-us must be in [1000, 10000000]')
 
     args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
