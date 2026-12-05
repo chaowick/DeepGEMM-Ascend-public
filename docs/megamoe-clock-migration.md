@@ -38,4 +38,6 @@ timer 开启且 clock 开启时，汇总还检查所有 rank 的共同 reference
 
 ## 验证状态
 
-本地 CPU 参数、统计和 trace 校验通过，设备编译与本入口的绿区八机运行尚待验证。原 PR1 的历史绿区结果仅作为来源证据，不视为本次迁移已通过。绿区八台 SSH 与容器均已确认可用，映射为宿主 `/var/tmp/deepep-test-20261203` → 容器 `/deepep-test`，固定源码已部署且 CPU 校验通过。容器内 SSH 默认落到宿主机，因此容器测试必须显式传入 `--worker-container deepep_test`。
+固定提交 `511e661` 的完整原生包在绿区八机容器构建/同步并通过导入；四组实机正式验证均退出 0，每组每档 64×30 样本，前后64卡空闲且无本轮残留进程。本地24项CPU测试通过。完整分布、极差、timer开销和未定位长尾见[四组实测报告](megamoe-clock-results.md)。原 PR1 历史结果与本次实测分别记录。
+
+绿区映射为宿主 `/var/tmp/deepep-test-20261203` → 容器 `/deepep-test`。容器内 SSH 默认落到宿主机，因此容器测试必须显式传入 `--worker-container deepep_test`。
