@@ -1,0 +1,24 @@
+{
+  "sha": "63341411609217ae2e51e84bd0ef247364f31cf7",
+  "tilexr_sha": "1e2e9f56c201e9f7801a3aaff7453537b577f30c",
+  "ep": 64,
+  "unit": "us",
+  "rounds_per_mode_per_shape": 60,
+  "order": ["off", "native", "tilexr", "tilexr", "native", "off"],
+  "array_order": ["min", "max", "p50", "p95"],
+  "source_event": "green-48189ddac993492298c7aa93ca981c00",
+  "source_comparison": "/home/c00996840/ai/DeepGEMM-Ascend-public/tilexr-clock-output/comparison-ep64-6334141-20261206-014307/tilexr-clock-comparison.json",
+  "all_devices_idle_after": true,
+  "run4_original_controller_exit": 1,
+  "run4_collection_recovered": true,
+  "run5_first_postflight_all_idle": false,
+  "tilexr_initial_training_p50_us": 10218953.334988328,
+  "rows": [
+    {"bs_per_rank":32,"off":{"slowest_rank":[97.628,108.182,102.103,106.8719],"all_rank":[83.758,108.182,96.2445,102.1531],"rank_range":[12.248,20.891,15.245,18.603]},"native":{"slowest_rank":[89.795,237.084,91.9715,94.955],"all_rank":[86.591,237.084,90.478,93.4321],"rank_range":[2.275,147.663,2.9025,4.0209]},"tilexr":{"slowest_rank":[89.815,95.524,92.113,94.00575],"all_rank":[87.028,95.524,90.958,93.2504],"rank_range":[2.006,3.983,2.7675,3.37295]},"native_host_p50_us":39403.46802119166,"tilexr_host_p50_us":111502.20400304534,"native_wait_p50_us":199864.7275,"tilexr_wait_p50_us":199544.9145},
+    {"bs_per_rank":64,"off":{"slowest_rank":[114.747,123.576,118.968,122.3449],"all_rank":[98.132,123.576,112.913,119.15955],"rank_range":[12.814,21.005,16.043,18.69375]},"native":{"slowest_rank":[107.104,111.551,108.7875,110.94425],"all_rank":[103.68,111.551,107.383,109.76815],"rank_range":[2.019,5.338,2.953,3.7136]},"tilexr":{"slowest_rank":[106.587,112.24,109.2055,111.25005],"all_rank":[103.756,112.24,108.0245,110.471],"rank_range":[2.089,4.173,2.9155,3.6954]},"native_host_p50_us":39280.069584492594,"tilexr_host_p50_us":111431.94549367763,"native_wait_p50_us":199975.1405,"tilexr_wait_p50_us":199510.712},
+    {"bs_per_rank":128,"off":{"slowest_rank":[174.473,183.917,179.369,182.07055],"all_rank":[160.49,183.917,173.511,179.4138],"rank_range":[12.471,19.656,15.906,18.84845]},"native":{"slowest_rank":[167.275,171.232,169.048,170.789],"all_rank":[164.259,171.232,167.758,169.8491],"rank_range":[2.045,4.184,2.8175,3.4368]},"tilexr":{"slowest_rank":[166.76,173.702,169.4105,170.9384],"all_rank":[164.196,173.702,168.0405,170.1141],"rank_range":[1.927,3.957,3.062,3.76145]},"native_host_p50_us":39329.35601915233,"tilexr_host_p50_us":111418.37848117575,"native_wait_p50_us":199881.111,"tilexr_wait_p50_us":199499.6125},
+    {"bs_per_rank":256,"off":{"slowest_rank":[303.125,316.38,306.7255,312.1316],"all_rank":[287.339,316.38,301.024,307.4551],"rank_range":[12.89,21.807,16.3975,19.0528]},"native":{"slowest_rank":[294.53,302.434,297.5845,301.3013],"all_rank":[291.923,302.434,296.099,299.6751],"rank_range":[2.357,4.505,2.963,4.2083]},"tilexr":{"slowest_rank":[294.197,302.938,296.9935,300.48485],"all_rank":[291.323,302.938,295.7875,299.5054],"rank_range":[2.052,5.149,3.1805,4.0884]},"native_host_p50_us":39297.14855621569,"tilexr_host_p50_us":111488.52450423874,"native_wait_p50_us":199823.4405,"tilexr_wait_p50_us":199575.579},
+    {"bs_per_rank":512,"off":{"slowest_rank":[498.132,511.854,503.76,508.37015],"all_rank":[483.638,511.854,497.5815,504.6621],"rank_range":[11.534,21.161,16.471,18.72965]},"native":{"slowest_rank":[488.451,501.708,493.5545,499.4865],"all_rank":[485.648,501.708,491.3155,496.89205],"rank_range":[1.955,7.23,3.881,5.9467]},"tilexr":{"slowest_rank":[489.626,503.144,493.9355,500.40055],"all_rank":[486.535,503.144,491.123,496.2539],"rank_range":[2.295,7.991,4.2765,6.83145]},"native_host_p50_us":39380.10355341248,"tilexr_host_p50_us":111728.06247486733,"native_wait_p50_us":199606.025,"tilexr_wait_p50_us":199500.8875},
+    {"bs_per_rank":1024,"off":{"slowest_rank":[935.432,951.333,941.6335,947.72665],"all_rank":[916.499,951.333,932.578,940.49725],"rank_range":[15.295,26.917,19.2935,24.4262]},"native":{"slowest_rank":[930.278,944.588,936.213,942.44705],"all_rank":[921.015,944.588,927.4485,933.376],"rank_range":[7.456,14.545,10.432,12.9088]},"tilexr":{"slowest_rank":[930.381,943.026,935.412,941.1569],"all_rank":[919.878,943.026,926.8745,931.90505],"rank_range":[8.177,13.702,10.8095,12.83335]},"native_host_p50_us":39339.87699565478,"tilexr_host_p50_us":111872.71410017274,"native_wait_p50_us":200106.8685,"tilexr_wait_p50_us":199418.5425}
+  ]
+}

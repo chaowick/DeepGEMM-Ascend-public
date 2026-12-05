@@ -3,6 +3,8 @@
 此实验位于 `codex/megamoe-tilexr-clock-sync`，从 PR #4 的 `c548490` 分出，不改动 PR #4。
 融合 kernel、原生 v3 timer、PMU 计时实现不变，不接入 Recorder。
 
+[64p 实测结果与 PR4 对照](megamoe-tilexr-clock-results.md)包含完整分布、开销及恢复记录。
+
 ## 后端与接口
 
 - `--clock-align 0`：关闭对齐。
