@@ -2,7 +2,10 @@
 import importlib.util
 import csv
 import json
+import io
+import shlex
 import sys
+import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -26,6 +29,30 @@ class FinishedProcess:
 
 
 class ClockLauncherTests(unittest.TestCase):
+    def test_remote_container_wraps_worker_but_not_local_controller(self):
+        command = "printf '%s' 'argument with spaces'"
+        remote = runner.shell('node1', command, local=False, container='deepep_test')
+        self.assertEqual(shlex.split(remote[-1]), ['docker', 'exec', '-i', 'deepep_test', 'bash', '-lc', command])
+        self.assertEqual(runner.shell('node0', command, local=True, container='deepep_test'), ['bash', '-lc', command])
+
+    def test_results_are_collected_from_container_paths(self):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as archive:
+            member = tarfile.TarInfo('case001/rank0008_timer.json')
+            payload = b'{"metadata":{}}'
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+        with TemporaryDirectory() as directory:
+            def receive(command, **kwargs):
+                tokens = shlex.split(command[-1])
+                self.assertEqual(tokens[:4], ['docker', 'exec', '-i', 'deepep_test'])
+                self.assertIn('/container/results/node01', tokens[-1])
+                kwargs['stdout'].write(data.getvalue())
+            target = Path(directory) / 'node01'
+            with patch.object(runner.subprocess, 'run', side_effect=receive):
+                runner.collect_container_results('node1', Path('/container/results/node01'), target, 'deepep_test')
+            self.assertEqual((target / 'case001/rank0008_timer.json').read_bytes(), payload)
+
     def test_clock_and_timer_are_independent_in_worker_commands(self):
         for timer in (0, 1):
             for clock in (0, 1):
@@ -36,7 +63,7 @@ class ClockLauncherTests(unittest.TestCase):
                         return FinishedProcess()
                     args = SimpleNamespace(hosts=['node0'], num_processes=8, python='python3',
                         num_tokens=[32], timer=timer, clock=clock, clock_lead_us=200000, measure_timer=False,
-                        routing='balanced', env_file=None, port=8361, timeout=60, repo=str(ROOT))
+                        routing='balanced', env_file=None, port=8361, timeout=60, repo=str(ROOT), worker_container=None)
                     with patch.object(runner.subprocess, 'Popen', side_effect=spawn):
                         runner.launch(args, Path(directory), ROOT)
                     command = commands[0]

@@ -13,6 +13,7 @@
 | `--clock-lead-us` | `200000` | 各 rank 提交操作的提前量，单位 us |
 | `--measure-timer` | 关闭 | 在 `--timer 1` 时额外采集三十轮 timer-on kernel 样本，以比较打点开销 |
 | `--output-root` | 当前目录 | 保存主控日志和收集结果；容器测试应指定宿主机映射目录 |
+| `--worker-container` | 不使用 Docker | 指定远端 worker 已存在的容器；node 0 应已位于该容器内，构建产物同步、导入、启动、清理和结果收集均走容器路径 |
 
 `--clock 1` 覆盖 correctness 主调用、性能采样、十轮 timer 预热及正式 trace；DeepEP baseline 的 dispatch/combine 也分别包在校准上下文内。干运行编译不执行时钟 collective。每次真实调用前在当前 NPU stream 上校准并等待共同 deadline；调用后通过该 stream 的同步拷贝完成放行记录检查，随后导出 trace。生产 `fp8_fp4_mega_moe` API 不隐式启用该功能。
 
@@ -22,9 +23,9 @@
 
 ```bash
 for clock in 0 1; do
-  bash scripts/pull_and_run_megamoe_ep64.sh --clock "$clock" --timer 0 \
+  bash scripts/pull_and_run_megamoe_ep64.sh --clock "$clock" --timer 0 --worker-container deepep_test \
     --output-root /path/to/host-mapped/results
-  bash scripts/pull_and_run_megamoe_ep64.sh --clock "$clock" --timer 1 --measure-timer \
+  bash scripts/pull_and_run_megamoe_ep64.sh --clock "$clock" --timer 1 --measure-timer --worker-container deepep_test \
     --output-root /path/to/host-mapped/results
 done
 ```
@@ -37,4 +38,4 @@ timer 开启且 clock 开启时，汇总还检查所有 rank 的共同 reference
 
 ## 验证状态
 
-本地 CPU 参数、统计和 trace 校验通过，设备编译与本入口的绿区八机运行尚待验证。原 PR1 的历史绿区结果仅作为来源证据，不视为本次迁移已通过。绿区环境探测目前遇到 SSH 认证失败；尚未确认 `deepep_test` 容器和宿主挂载状态。
+本地 CPU 参数、统计和 trace 校验通过，设备编译与本入口的绿区八机运行尚待验证。原 PR1 的历史绿区结果仅作为来源证据，不视为本次迁移已通过。绿区八台 SSH 与容器均已确认可用，映射为宿主 `/var/tmp/deepep-test-20261203` → 容器 `/deepep-test`，固定源码已部署且 CPU 校验通过。容器内 SSH 默认落到宿主机，因此容器测试必须显式传入 `--worker-container deepep_test`。

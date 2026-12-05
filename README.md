@@ -249,7 +249,7 @@ export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 绿区八机容器运行时，在 `deepep_test` 中将本仓库和输出目录放到宿主机 bind mount 下。确认八机目标设备空闲后，在 node 0 执行：
 
 ```bash
-bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 --clock 1 \
+bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 --clock 1 --worker-container deepep_test \
   --output-root /path/to/host-mapped/results
 ```
 

@@ -6,11 +6,16 @@ import json
 import math
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
+import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import time
+import tarfile
+import tempfile
 from clock_ab.dispatch_distributions import distribution
 
 
@@ -20,17 +25,42 @@ SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=accept-new']
 
 
-def shell(host, command, *, local):
+def shell(host, command, *, local, container=None):
     if local:
         return ['bash', '-lc', command]
+    if container:
+        return ['ssh', *SSH_OPTIONS, host,
+                shlex.join(['docker', 'exec', '-i', container, 'bash', '-lc', command])]
     return ['ssh', *SSH_OPTIONS, host,
             shlex.join(['bash', '-lc', command])]
 
 
-def code_shell(host, command, action, snapshot, *, local=False):
-    if not local and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':
+def code_shell(host, command, action, snapshot, *, local=False, container=None):
+    if not local and container is None and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':
         return ['ssh', *SSH_OPTIONS, host, shlex.join([f'ep64-code-{action}', snapshot.name])]
-    return shell(host, command, local=local)
+    return shell(host, command, local=local, container=container)
+
+
+def collect_container_results(host, stage, destination, container):
+    """从 worker 容器收集结果；容器路径无需与宿主路径相同。"""
+    command = shlex.join(['tar', '-czf', '-', '-C', str(stage), '.'])
+    with tempfile.TemporaryFile(dir=destination.parent) as incoming:
+        subprocess.run(shell(host, command, local=False, container=container),
+                       stdout=incoming, check=True, timeout=180)
+        incoming.seek(0)
+        destination.mkdir()
+        with tarfile.open(fileobj=incoming, mode='r:gz') as archive:
+            for member in archive:
+                relative = PurePosixPath(member.name)
+                if relative.is_absolute() or '..' in relative.parts or not (member.isdir() or member.isfile()):
+                    raise RuntimeError('Unsafe worker result archive member')
+                target = destination.joinpath(*relative.parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as source, target.open('xb') as output:
+                        shutil.copyfileobj(source, output)
 
 
 def prepare_code(args, output):
@@ -53,7 +83,8 @@ def prepare_code(args, output):
 
     def sync(host):
         target = shlex.quote(str(snapshot))
-        probe = subprocess.run(code_shell(host, f'test -d {target}', 'exists', snapshot)).returncode
+        probe = subprocess.run(code_shell(host, f'test -d {target}', 'exists', snapshot,
+                                         container=args.worker_container)).returncode
         if probe == 0:
             return host, 'cached'
         if probe != 1:
@@ -64,7 +95,7 @@ def prepare_code(args, output):
                              """trap 'rm -rf -- "$tmp"' EXIT""", 'tar -xzf - -C "$tmp"',
                              f'mv -T "$tmp" {target} || test -d {target}'])
         with archive.open('rb') as f:
-            subprocess.run(code_shell(host, install, 'receive', snapshot), stdin=f, check=True)
+            subprocess.run(code_shell(host, install, 'receive', snapshot, container=args.worker_container), stdin=f, check=True)
         return host, 'synced'
 
     with ThreadPoolExecutor(max_workers=len(args.hosts)) as pool:
@@ -81,7 +112,8 @@ def prepare_code(args, output):
             node, host = item
             log = output / f'node{node:02d}_import.log'
             with log.open('w') as f:
-                rc = subprocess.run(code_shell(host, check, 'import', snapshot, local=node == 0),
+                rc = subprocess.run(code_shell(host, check, 'import', snapshot, local=node == 0,
+                                              container=args.worker_container),
                                     stdout=f, stderr=subprocess.STDOUT).returncode
             if rc:
                 raise RuntimeError(f'{host} could not import packaged DeepGEMM; see {log}')
@@ -133,7 +165,8 @@ def launch(args, output, code):
             command = 'set -e\n' + '\n'.join(setup)
             log = (output / f'node{node:02d}.log').open('wb')
             logs.append(log)
-            jobs[node] = subprocess.Popen(shell(host, command, local=node == 0), stdout=log, stderr=subprocess.STDOUT)
+            jobs[node] = subprocess.Popen(shell(host, command, local=node == 0, container=args.worker_container),
+                                          stdout=log, stderr=subprocess.STDOUT)
         pending = set(jobs)
         while pending:
             for node in list(pending):
@@ -145,15 +178,19 @@ def launch(args, output, code):
             if pending:
                 time.sleep(1)
         for node, host in enumerate(args.hosts[1:], 1):
-            subprocess.run(['scp', '-r', *SSH_OPTIONS,
-                            f'{host}:{stages[node]}', str(output / f'node{node:02d}')], check=True)
+            if args.worker_container:
+                collect_container_results(host, stages[node], output / f'node{node:02d}', args.worker_container)
+            else:
+                subprocess.run(['scp', '-r', *SSH_OPTIONS,
+                                f'{host}:{stages[node]}', str(output / f'node{node:02d}')], check=True)
     finally:
         for node, job in jobs.items():
             if job.poll() is None:
                 pidfile = shlex.quote(str(stages[node] / 'worker.pid'))
                 cmd = f'if read -r p < {pidfile}; then kill -TERM -- "-$p" 2>/dev/null || true; fi'
                 try:
-                    subprocess.run(shell(args.hosts[node], cmd, local=node == 0), timeout=15, check=False)
+                    subprocess.run(shell(args.hosts[node], cmd, local=node == 0, container=args.worker_container),
+                                   timeout=15, check=False)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
                 if job.poll() is None:
@@ -237,6 +274,8 @@ def main():
                         help='时钟定时放行提前量，单位 us，默认 %(default)s')
     parser.add_argument('--output-root', type=Path, default=Path.cwd(),
                         help='日志和 results 的父目录，默认当前目录；容器内请指定宿主机映射目录')
+    parser.add_argument('--worker-container',
+                        help='远端 worker 在指定的现有 Docker 容器中执行；node 0 应已在该容器内，默认不使用 Docker')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
@@ -251,7 +290,8 @@ def main():
             not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute() or
             not 1_000 <= args.clock_lead_us <= 10_000_000 or not args.output_root.is_absolute() or
-            (args.measure_timer and not args.timer)):
+            (args.measure_timer and not args.timer) or
+            (args.worker_container and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.worker_container) is None)):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
     # Stop peer workers if the controller receives SIGTERM as well as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
